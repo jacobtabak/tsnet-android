@@ -1,0 +1,137 @@
+# tsnet-android
+
+A [Tailscale](https://tailscale.com) node inside your Android app's own process, as a prebuilt AAR. Your app reaches
+its tailnet without the Tailscale app, without a VPN (so it never takes Android's one VPN slot), and without anyone
+having a Tailscale account on the device: give the node an auth key and it joins.
+
+It's Tailscale's [tsnet](https://tailscale.com/kb/1244/tsnet) (WireGuard and a TCP/IP stack in user space), built
+with gomobile, plus what it takes to make it work as an Android app:
+
+- **A SOCKS5 proxy on loopback** that reaches tailnet addresses only, and only with its password (every app on the
+  device can reach loopback). Point OkHttp (or anything that speaks SOCKS5) at it for tailnet addresses.
+- **Android's network changes**: tsnet built for Android only looks for a new network every 10 minutes, counting on
+  the app to say. `Node.networkChanged` is how you say, so a switch from Wi-Fi to mobile data doesn't leave the node
+  on a network that's gone.
+- **Android's sandbox**: apps can't open the netlink socket Go's `net.Interfaces` needs, and have no
+  `/etc/resolv.conf` (Tailscale's `feature/androidbin`).
+- **Status as JSON**, and a listener told whenever it may have changed.
+- **ProGuard rules**: gomobile's classes are called from native code by name, and R8 would strip them.
+
+Not affiliated with or endorsed by Tailscale Inc. It's used by [Couchbot](https://github.com/jacobtabak/couchbot).
+
+## Adding it
+
+Each release has the AAR as an asset: `tsnet-android-<version>.aar`, with arm64-v8a, armeabi-v7a and x86_64 (the
+emulator). Gradle can download it from there by version:
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        ivy("https://github.com/jacobtabak/tsnet-android/releases/download") {
+            patternLayout { artifact("v[revision]/[artifact]-[revision].[ext]") }
+            metadataSources { artifact() }
+            content { includeModule("io.github.jacobtabak", "tsnet-android") }
+        }
+    }
+}
+
+// build.gradle.kts
+dependencies {
+    implementation("io.github.jacobtabak:tsnet-android:0.1.0@aar")
+}
+```
+
+The native library is about 18 MB per ABI (uncompressed). To ship only phones' ABIs in a release build:
+`ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }`.
+
+## Using it
+
+```kotlin
+import io.github.jacobtabak.tsnet.Listener
+import io.github.jacobtabak.tsnet.Tsnet
+
+// dir keeps the node's identity: it joins once and stays a member. Use noBackupFilesDir, so a backup restored on
+// another device doesn't bring this one's keys along.
+val node = Tsnet.start(
+    context.noBackupFilesDir.resolve("tailnet").path,
+    "my-app-pixel-9",           // its name in the tailnet's machine list
+    authKey,                    // "" to sign in at the URL Status reports instead
+    "app", proxyPassword,       // the proxy's sign-in: random, new each time the app starts
+    object : Listener {
+        override fun changed() { /* read node.status() (off the main thread) */ }
+    },
+)
+
+node.status()      // {"state":"Running","ips":["100.101.102.103"],"health":[],"authUrl":"…","error":"…"}
+node.proxyPort()   // the SOCKS5 proxy, on 127.0.0.1 (not ::1)
+node.networkChanged("wlan0", "192.168.1.1")  // the new default network's interface and gateway; "" for none
+node.close()       // off the tailnet until it's started again
+node.logout()      // off the tailnet for good (gives up its key), then closes; delete dir afterwards
+```
+
+`state` is Tailscale's: `NoState`, `NeedsLogin` (sign in at `authUrl`), `NeedsMachineAuth` (approve it in the admin
+console), `Starting`, `Running`, `Stopped`. `error` is why it last failed to join (a refused auth key), if it did.
+
+Sending tailnet addresses through the proxy with OkHttp:
+
+```kotlin
+val proxySelector = object : ProxySelector() {
+    override fun select(uri: URI): List<Proxy> =
+        if (isTailnetAddress(uri.host)) {   // 100.64.0.0/10, fd7a:115c:a1e0::/48
+            listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), node.proxyPort().toInt())))
+        } else {
+            listOf(Proxy.NO_PROXY)
+        }
+    override fun connectFailed(uri: URI, address: SocketAddress, e: IOException) = Unit
+}
+val client = OkHttpClient.Builder().proxySelector(proxySelector).build()
+
+// Java's SOCKS client asks the default Authenticator for the proxy's sign-in: answer only for this proxy.
+Authenticator.setDefault(object : Authenticator() {
+    override fun getPasswordAuthentication() =
+        if (requestingProtocol == "SOCKS5" && requestingPort == node.proxyPort().toInt()) {
+            PasswordAuthentication("app", proxyPassword.toCharArray())
+        } else null
+})
+```
+
+The proxy takes IP addresses only (the app resolves names; MagicDNS names aren't resolved through it).
+
+Telling the node about network changes: follow the best network that isn't a VPN (with the Tailscale app's VPN on,
+the default network is the VPN, which stays the same when Wi-Fi gives way to mobile data):
+
+```kotlin
+val request = NetworkRequest.Builder()
+    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    .build()
+connectivityManager.registerBestMatchingNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+    override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
+        val gateway = link.routes.firstOrNull { it.isDefaultRoute && it.hasGateway() }?.gateway?.hostAddress
+        node.networkChanged(link.interfaceName.orEmpty(), gateway.orEmpty())
+    }
+    override fun onLost(network: Network) = node.networkChanged("", "")
+}, handler)
+```
+
+(`registerBestMatchingNetworkCallback` is Android 12+; before that, `registerDefaultNetworkCallback`.) This needs
+`ACCESS_NETWORK_STATE`. Starting with no network at all fails (Tailscale finds no interface): start again once there
+is one.
+
+## Building it
+
+Only the NDK is needed: the build downloads Go, and builds gomobile at the version `go.mod` pins.
+
+```bash
+sdkmanager "ndk;30.0.16248370"
+./gradlew :tsnet:assembleRelease    # tsnet/build/outputs/aar/tsnet-release.aar
+```
+
+The Go source is `tsnet/src/main/go`; Tailscale's version is in its `go.mod`. Pushing a tag `v<version>` builds the
+AAR on GitHub Actions and publishes the release.
+
+## License
+
+BSD 3-Clause (`LICENSE`). The AAR includes Tailscale (BSD 3-Clause, Tailscale Inc & contributors), Go's standard
+library (BSD 3-Clause) and their dependencies, each under its own license.

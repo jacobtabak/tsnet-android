@@ -1,0 +1,43 @@
+# Builds the AAR for a version tag (v0.2.0) and publishes it as that release's asset, tsnet-android-0.2.0.aar, which
+# apps download by version (see the README). Building takes a while (Go for three ABIs); apps never build it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-37.0 build-tools;37.0.0"
+
+      - name: Install the NDK
+        run: sdkmanager "ndk;$(sed -n 's/^val ndkRelease = "\(.*\)"/\1/p' tsnet/build.gradle.kts)"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./gradlew :tsnet:assembleRelease --console=plain -Pversion="$VERSION"
+          mkdir out
+          cp tsnet/build/outputs/aar/tsnet-release.aar "out/tsnet-android-$VERSION.aar"
+          (cd out && sha256sum "tsnet-android-$VERSION.aar" > "tsnet-android-$VERSION.aar.sha256")
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
