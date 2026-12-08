@@ -178,3 +178,77 @@ abstract class UnpackGoLibrary : DefaultTask() {
         }
     }
 }
+
+/**
+ * The licenses of everything the bound library compiles in, for the AAR (their licenses ask binary copies to carry
+ * them): every module the package and gomobile's runtime (golang.org/x/mobile/bind) depend on, as built for Android,
+ * each module's license files from its root, and Go's own for its standard library.
+ */
+@CacheableTask
+abstract class GoLicenses : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: DirectoryProperty
+
+    /** The unpacked distribution's `go` directory: tracked by [goVersion]. */
+    @get:Internal
+    abstract val goRoot: DirectoryProperty
+
+    @get:Input
+    abstract val goVersion: Property<String>
+
+    @get:Input
+    abstract val tags: ListProperty<String>
+
+    /** The library's own license, first. */
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val ownLicense: RegularFileProperty
+
+    /** Assets for the AAR: the notices are tsnet-android/THIRD_PARTY_NOTICES.txt in it. */
+    @get:OutputDirectory
+    abstract val assets: DirectoryProperty
+
+    @get:Inject
+    abstract val exec: ExecOperations
+
+    @TaskAction
+    fun collect() {
+        val exe = if (File.separatorChar == '\\') ".exe" else ""
+        val root = goRoot.get().asFile
+        val listed = java.io.ByteArrayOutputStream()
+        exec.exec {
+            executable(root.resolve("bin/go$exe"))
+            args(
+                "list", "-deps", "-tags", tags.get().joinToString(","),
+                "-f", "{{if .Standard}}std{{else}}{{with .Module}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}",
+                ".", "golang.org/x/mobile/bind/java", "golang.org/x/mobile/bind/seq",
+            )
+            workingDir(sources.get().asFile)
+            environment(
+                mapOf(
+                    "GOROOT" to root.path, "GOTOOLCHAIN" to "local", "GOFLAGS" to "-mod=readonly",
+                    "GOOS" to "android", "GOARCH" to "arm64", "CGO_ENABLED" to "1",
+                ),
+            )
+            standardOutput = listed
+        }
+        val modules = listed.toString().lines().filter { it.isNotBlank() }.toSortedSet()
+        val licenseName = Regex("(?i)^(licen[cs]e|copying|notice|patents)(\\..*)?$")
+        val text = buildString {
+            append("tsnet-android\n\n").append(ownLicense.get().asFile.readText().trim()).append("\n")
+            for (line in modules) {
+                val fields = line.split('\t')
+                // The library's own module (no version): its license is the first one.
+                if (line != "std" && fields.getOrNull(1).isNullOrEmpty()) continue
+                val name = if (line == "std") "Go (the standard library and runtime) ${goVersion.get()}" else "${fields[0]} ${fields[1]}"
+                val dir = if (line == "std") root else File(fields[2])
+                val files = dir.listFiles { f -> f.isFile && licenseName.matches(f.name) }.orEmpty().sortedBy { it.name }
+                check(files.isNotEmpty()) { "No license file in $dir ($name)" }
+                append("\n").append("=".repeat(80)).append("\n").append(name).append("\n")
+                files.forEach { append("\n").append(it.readText().trim()).append("\n") }
+            }
+        }
+        assets.get().asFile.resolve("tsnet-android/THIRD_PARTY_NOTICES.txt").apply { parentFile.mkdirs() }.writeText(text)
+    }
+}

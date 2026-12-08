@@ -7,11 +7,14 @@ having a Tailscale account on the device: give the node an auth key and it joins
 It's Tailscale's [tsnet](https://tailscale.com/kb/1244/tsnet) (WireGuard and a TCP/IP stack in user space), built
 with gomobile, plus what it takes to make it work as an Android app:
 
-- **A SOCKS5 proxy on loopback** that reaches tailnet addresses only, and only with its password (every app on the
-  device can reach loopback). Point OkHttp (or anything that speaks SOCKS5) at it for tailnet addresses.
+- **A SOCKS5 proxy on loopback** that reaches peers on the tailnet only, over TCP, through WireGuard, and only with
+  its password (every app on the device can reach loopback). Point OkHttp (or anything that speaks SOCKS5) at it for
+  tailnet addresses. An address in Tailscale's range that isn't a peer is refused, never sent out on the device's
+  own network (tsnet's own dialer does that on Android, and 100.64.0.0/10 is also carriers' NAT space).
 - **Android's network changes**: tsnet built for Android only looks for a new network every 10 minutes, counting on
   the app to say. `Node.networkChanged` is how you say, so a switch from Wi-Fi to mobile data doesn't leave the node
-  on a network that's gone.
+  on a network that's gone. The node reports that network to Tailscale as the device's interface (an app can't list
+  them), so Tailscale sees the switch and moves its connections.
 - **Android's sandbox**: apps can't open the netlink socket Go's `net.Interfaces` needs, and have no
   `/etc/resolv.conf` (Tailscale's `feature/androidbin`).
 - **Status as JSON**, and a listener told whenever it may have changed.
@@ -62,7 +65,9 @@ val node = Tsnet.start(
     authKey,                    // "" to sign in at the URL Status reports instead
     "app", proxyPassword,       // the proxy's sign-in: random, new each time the app starts
     object : Listener {
-        override fun changed() { /* read node.status() (off the main thread) */ }
+        // On one of the node's goroutines, possibly before start returns: signal something that then reads
+        // node.status() (off the main thread). Return quickly, and never throw.
+        override fun changed() { changes.trySend(Unit) }
     },
 )
 
@@ -99,7 +104,10 @@ Authenticator.setDefault(object : Authenticator() {
 })
 ```
 
-The proxy takes IP addresses only (the app resolves names; MagicDNS names aren't resolved through it).
+The proxy takes IP addresses only (the app resolves names; MagicDNS names aren't resolved through it), and TCP only.
+A connection to a peer waits up to 15 s while the node starts (it knows no peers until it has its network map), then
+fails; one to an address that isn't a peer of a running node fails at once. The proxy holds 512 connections at most,
+and closes one that hasn't finished its SOCKS handshake within 25 s.
 
 Telling the node about network changes: follow the best network that isn't a VPN (with the Tailscale app's VPN on,
 the default network is the VPN, which stays the same when Wi-Fi gives way to mobile data):
@@ -124,7 +132,7 @@ is one.
 
 Release assets can be replaced under the same tag, so pin the AAR's sha256 with Gradle's
 [dependency verification](https://docs.gradle.org/current/userguide/dependency_verification.html) (each release
-publishes it beside the AAR; releases from v0.1.1 on are immutable).
+publishes it beside the AAR; releases from v0.2.0 on are immutable).
 
 ## Building it
 
@@ -140,5 +148,7 @@ AAR on GitHub Actions and publishes the release.
 
 ## License
 
-BSD 3-Clause (`LICENSE`). The AAR includes Tailscale (BSD 3-Clause, Tailscale Inc & contributors), Go's standard
-library (BSD 3-Clause) and their dependencies, each under its own license.
+BSD 3-Clause (`LICENSE`). The AAR compiles in Tailscale (BSD 3-Clause), wireguard-go (MIT), gVisor (Apache 2.0), Go
+and its standard library (BSD 3-Clause) and their dependencies, each under its own license. Their licenses ask that
+copies of the binary carry them: the AAR has them all as an asset, `tsnet-android/THIRD_PARTY_NOTICES.txt`, which
+ends up in your app's assets (show it with your app's other open-source licenses), and each release has it too.

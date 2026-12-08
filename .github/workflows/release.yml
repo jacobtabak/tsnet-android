@@ -1,6 +1,9 @@
 # Builds the AAR for a version tag (v0.2.0) and publishes it as that release's asset, tsnet-android-0.2.0.aar, which
-# apps download by version (see the README). Building takes a while (Go for three ABIs); apps never build it.
-# Actions are pinned by commit: this job can write releases, and its output ships inside apps.
+# apps download by version (see the README), with its sha256 and the licenses of what it compiles in. Building takes a
+# while (Go for three ABIs); apps never build it.
+#
+# Its output ships inside apps, so: actions are pinned by commit; the build has a read-only token, and only the publish
+# job, which runs nothing from the repository, can write releases; and the repository's releases are immutable.
 name: Release
 
 on:
@@ -8,13 +11,15 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
@@ -36,9 +41,31 @@ jobs:
           ./gradlew :tsnet:assembleRelease --console=plain -Pversion="$VERSION"
           mkdir out
           cp tsnet/build/outputs/aar/tsnet-release.aar "out/tsnet-android-$VERSION.aar"
+          cp tsnet/build/go/notices/tsnet-android/THIRD_PARTY_NOTICES.txt out/
           (cd out && sha256sum "tsnet-android-$VERSION.aar" > "tsnet-android-$VERSION.aar.sha256")
+
+      - name: Test
+        working-directory: tsnet/src/main/go
+        run: GOTOOLCHAIN=local "$GITHUB_WORKSPACE/tsnet/build/go/sdk/go/bin/go" test ./...
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+          path: out
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" out/* -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

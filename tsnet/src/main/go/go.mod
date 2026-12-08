@@ -2,7 +2,10 @@ module github.com/jacobtabak/tsnet-android
 
 go 1.27.4
 
-require tailscale.com v1.106.4
+require (
+	golang.org/x/net v0.63.0
+	tailscale.com v1.106.4
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -40,7 +43,6 @@ require (
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/mobile v0.0.0-20261202152028-1141fba19917 // indirect
 	golang.org/x/mod v0.43.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/oauth2 v0.37.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

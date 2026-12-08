@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Gradle's dependency verification, for the Go toolchain the build downloads from go.dev (it compiles everything that
+  ships): each host's archive is pinned to the sha256 go.dev publishes (https://go.dev/dl/?mode=json&include=all).
+  A new Go goes in with its archives' sha256. Everything else (Google's Maven, Maven Central, the plugin portal) is
+  trusted, as Maven repositories are.
+-->
+<verification-metadata xmlns="https://schema.gradle.org/dependency-verification"
+                       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                       xsi:schemaLocation="https://schema.gradle.org/dependency-verification https://schema.gradle.org/dependency-verification/dependency-verification-1.3.xsd">
+   <configuration>
+      <verify-metadata>false</verify-metadata>
+      <verify-signatures>false</verify-signatures>
+      <trusted-artifacts>
+         <trust group="^(?!dev\.golang$).*$" regex="true" reason="Only the Go toolchain is pinned"/>
+      </trusted-artifacts>
+   </configuration>
+   <components>
+      <component group="dev.golang" name="go" version="1.27.4">
+         <artifact name="go-1.27.4-darwin-amd64.tar.gz">
+            <sha256 value="2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43" origin="go.dev"/>
+         </artifact>
+         <artifact name="go-1.27.4-darwin-arm64.tar.gz">
+            <sha256 value="91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4" origin="go.dev"/>
+         </artifact>
+         <artifact name="go-1.27.4-linux-amd64.tar.gz">
+            <sha256 value="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840" origin="go.dev"/>
+         </artifact>
+         <artifact name="go-1.27.4-linux-arm64.tar.gz">
+            <sha256 value="3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92" origin="go.dev"/>
+         </artifact>
+         <artifact name="go-1.27.4-windows-amd64.zip">
+            <sha256 value="178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e" origin="go.dev"/>
+         </artifact>
+         <artifact name="go-1.27.4-windows-arm64.zip">
+            <sha256 value="9e7a72565792b8ab370b37ac9ac109799237abacb39ff2f541c438b963c0cc64" origin="go.dev"/>
+         </artifact>
+      </component>
+   </components>
+</verification-metadata>
