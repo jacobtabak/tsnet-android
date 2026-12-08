@@ -72,6 +72,17 @@ val bindGo = tasks.register<GomobileBind>("bindGo") {
     aar = layout.buildDirectory.file("go/gomobile.aar")
 }
 
+// What the AAR compiles in, with their licenses: assets/tsnet-android/THIRD_PARTY_NOTICES.txt in the app.
+val goLicenses = tasks.register<GoLicenses>("goLicenses") {
+    sources = layout.projectDirectory.dir("src/main/go")
+    goRoot = unpackGo.flatMap { it.sdk.dir("go") }
+    dependsOn(unpackGo)
+    goVersion = goToolchain
+    tags = bindGo.flatMap { it.tags }
+    ownLicense = rootProject.layout.projectDirectory.file("LICENSE")
+    assets = layout.buildDirectory.dir("go/notices")
+}
+
 val unpackGoLibrary = tasks.register<UnpackGoLibrary>("unpackGoLibrary") {
     aar = bindGo.flatMap { it.aar }
     classesJar = layout.buildDirectory.file("go/lib/classes.jar")
@@ -82,4 +93,5 @@ dependencies { implementation(files(unpackGoLibrary.flatMap { it.classesJar })) 
 
 androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(unpackGoLibrary, UnpackGoLibrary::jniLibs)
+    variant.sources.assets?.addGeneratedSourceDirectory(goLicenses, GoLicenses::assets)
 }

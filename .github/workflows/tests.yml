@@ -1,0 +1,37 @@
+# The proxy's and the interfaces' tests (Go, on the runner: they don't need Android) on every push and pull request.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: "platforms;android-37.0"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+
+      # The Go the build pins (checked against its sha256), and the licenses of what the AAR compiles in.
+      - name: Go
+        run: ./gradlew :tsnet:unpackGo :tsnet:goLicenses --console=plain
+
+      - name: Test
+        working-directory: tsnet/src/main/go
+        run: GOTOOLCHAIN=local "$GITHUB_WORKSPACE/tsnet/build/go/sdk/go/bin/go" test -race ./...
