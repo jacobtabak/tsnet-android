@@ -1,5 +1,6 @@
 # Builds the AAR for a version tag (v0.2.0) and publishes it as that release's asset, tsnet-android-0.2.0.aar, which
 # apps download by version (see the README). Building takes a while (Go for three ABIs); apps never build it.
+# Actions are pinned by commit: this job can write releases, and its output ships inside apps.
 name: Release
 
 on:
@@ -13,21 +14,21 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: "platforms;android-37.0 build-tools;37.0.0"
 
       - name: Install the NDK
         run: sdkmanager "ndk;$(sed -n 's/^val ndkRelease = "\(.*\)"/\1/p' tsnet/build.gradle.kts)"
 
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
 
       - name: Build
         run: |

@@ -42,6 +42,9 @@ dependencies {
 }
 ```
 
+It needs Android 10 (API 29) or later. An app can hold only one gomobile library: each brings its own `go.*` classes
+and `libgojni.so`, which would clash.
+
 The native library is about 18 MB per ABI (uncompressed). To ship only phones' ABIs in a release build:
 `ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }`.
 
@@ -118,6 +121,10 @@ connectivityManager.registerBestMatchingNetworkCallback(request, object : Connec
 (`registerBestMatchingNetworkCallback` is Android 12+; before that, `registerDefaultNetworkCallback`.) This needs
 `ACCESS_NETWORK_STATE`. Starting with no network at all fails (Tailscale finds no interface): start again once there
 is one.
+
+Release assets can be replaced under the same tag, so pin the AAR's sha256 with Gradle's
+[dependency verification](https://docs.gradle.org/current/userguide/dependency_verification.html) (each release
+publishes it beside the AAR; releases from v0.1.1 on are immutable).
 
 ## Building it
 
