@@ -87,6 +87,26 @@ func TestWaitsForThePeerWhileTheNodeStarts(t *testing.T) {
 	c.Close()
 }
 
+// The node gets its network map, and goes running, between the dial's look for the peer and its look at the state:
+// the peer is there after all.
+type mapArrivesTunnel struct{ *fakeTunnel }
+
+func (m mapArrivesTunnel) running(ctx context.Context) (bool, error) {
+	m.mu.Lock()
+	m.peers = map[netip.Addr]bool{peer: true}
+	m.mu.Unlock()
+	return true, nil
+}
+
+func TestPeerFoundAsTheNodeStartsRunning(t *testing.T) {
+	tun := mapArrivesTunnel{&fakeTunnel{peers: map[netip.Addr]bool{}, target: echoServer(t)}}
+	c, err := dialThroughTunnel(context.Background(), tun, "tcp", peer.String()+":80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
+
 func TestProxyNeedsThePasswordAndRelays(t *testing.T) {
 	echo := echoServer(t)
 	tun := &fakeTunnel{peers: map[netip.Addr]bool{peer: true}, target: echo}

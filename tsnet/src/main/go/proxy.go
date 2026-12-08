@@ -60,8 +60,12 @@ func dialThroughTunnel(ctx context.Context, t tunnel, network, address string) (
 		if err != nil {
 			return nil, err
 		}
-		if running {
+		// Looked at again once running: the node may have got its network map, and gone running, since the first look.
+		if running && !t.isPeer(dst.Addr()) {
 			return nil, fmt.Errorf("tsnet proxy: %v is not a peer on the tailnet", dst.Addr())
+		}
+		if running {
+			break
 		}
 		select {
 		case <-ctx.Done():
