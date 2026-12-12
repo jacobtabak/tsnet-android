@@ -104,13 +104,15 @@ Authenticator.setDefault(object : Authenticator() {
 })
 ```
 
-The proxy takes a peer's address or its MagicDNS name (`machine.tailnet.ts.net`, or the machine name alone when only
-one peer has it), and TCP only. A name is resolved from the node's network map alone, never the device's DNS or the
-internet, so an HTTPS client can reach a peer by the name on its certificate (Tailscale Serve's): send the name
-through the proxy unresolved (OkHttp does, for a host its `ProxySelector` sends to a SOCKS proxy) rather than looking
-it up on the device. A connection to a peer waits up to 15 s while the node starts (it knows no peers until it has its
-network map), then fails; one to an address or name that isn't a peer of a running node fails at once. The proxy holds 512 connections at most,
-and closes one that hasn't finished its SOCKS handshake within 25 s.
+The proxy takes a peer's address or its whole MagicDNS name (`machine.tailnet.ts.net`; never the machine name alone,
+which a node shared in from another tailnet could answer to), and TCP only. A name is resolved from the node's network
+map alone (kept in memory as the node hears of it), never the device's DNS or the internet, and the address goes
+through the same checks as one given by number, so an HTTPS client can reach a peer by the name on its certificate
+(Tailscale Serve's): send the name through the proxy unresolved (OkHttp does, for a host its `ProxySelector` sends to
+a SOCKS proxy) rather than looking it up on the device. A connection to a peer waits up to 15 s while the node starts
+(it knows no peers until it has its network map), then fails; one to an address or name that isn't a peer of a running
+node fails at once. The proxy holds 512 connections at most, and closes one that hasn't finished its SOCKS handshake
+within 25 s.
 
 Telling the node about network changes: follow the best network that isn't a VPN (with the Tailscale app's VPN on,
 the default network is the VPN, which stays the same when Wi-Fi gives way to mobile data):

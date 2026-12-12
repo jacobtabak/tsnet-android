@@ -34,19 +34,12 @@ const maxProxyConns = 512
 
 // tunnel is what the proxy needs of the node to dial: whether an address is a peer (WireGuard reaches it), dialing a
 // peer through the tunnel, whether the node is running (once it is, an address that's no peer won't become one), and
-// the peers its network map names (empty until it has one).
+// the addresses of the peer its network map gives a MagicDNS name (none until it has a network map).
 type tunnel interface {
 	isPeer(ip netip.Addr) bool
 	dialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 	running(ctx context.Context) (bool, error)
-	peerNames(ctx context.Context) ([]namedPeer, error)
-}
-
-// namedPeer is a peer as the network map names it: its MagicDNS name (machine.tailnet.ts.net., as the control server
-// gives it) and its Tailscale addresses.
-type namedPeer struct {
-	name string
-	ips  []netip.Addr
+	peerNamed(name string) []netip.Addr
 }
 
 // dialThroughTunnel connects to a peer on the tailnet over TCP, through the tunnel and nowhere else.
@@ -54,9 +47,10 @@ type namedPeer struct {
 // Not tsnet's Server.Dial: on Android, an address it has no peer for (one the ACLs hide, a removed device, the node
 // still starting) goes out on the device's own network, unencrypted, and 100.64.0.0/10 is also carriers' NAT space.
 //
-// An address may be a peer's MagicDNS name (an HTTPS client sends the name, so the server's certificate can be checked
-// against it). It's resolved from the node's network map alone, never the device's DNS or the internet: a name no peer
-// has is refused as an address that's no peer is, and the peer's address is then dialed as any other.
+// An address may be a peer's whole MagicDNS name (an HTTPS client sends the name, so the server's certificate can be
+// checked against it). It's resolved from the node's network map alone, never the device's DNS or the internet: a
+// name no peer has is refused as an address that's no peer is, and the peer's address then goes through the same
+// checks as any other (on the tailnet, a peer), so the map can only ever lead to a peer.
 func dialThroughTunnel(ctx context.Context, t tunnel, network, address string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("tsnet proxy: only TCP, not %s", network)
@@ -113,7 +107,7 @@ func nameAndPort(address string) (name string, port uint16, ok bool) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return "", 0, false
 	}
-	name = strings.ToLower(strings.TrimSuffix(host, "."))
+	name = canonicalName(host)
 	if name == "" || len(name) > 253 || strings.ContainsFunc(name, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.')
 	}) {
@@ -126,9 +120,8 @@ func nameAndPort(address string) (name string, port uint16, ok bool) {
 // node starts and has no network map yet.
 func resolvePeerName(ctx context.Context, t tunnel, network, name string) (netip.Addr, error) {
 	for {
-		ip, found, err := lookUpPeerName(ctx, t, network, name)
-		if err != nil || found {
-			return ip, err
+		if ips := t.peerNamed(name); ips != nil {
+			return addrFor(ips, network, name)
 		}
 		running, err := t.running(ctx)
 		if err != nil {
@@ -137,9 +130,8 @@ func resolvePeerName(ctx context.Context, t tunnel, network, name string) (netip
 		if running {
 			// Looked at again once running: the node may have got its network map, and gone running, since the first
 			// look.
-			ip, found, err := lookUpPeerName(ctx, t, network, name)
-			if err != nil || found {
-				return ip, err
+			if ips := t.peerNamed(name); ips != nil {
+				return addrFor(ips, network, name)
 			}
 			return netip.Addr{}, fmt.Errorf("tsnet proxy: no peer on the tailnet is called %s", name)
 		}
@@ -151,54 +143,23 @@ func resolvePeerName(ctx context.Context, t tunnel, network, name string) (netip
 	}
 }
 
-// lookUpPeerName looks name up among the peers the network map names: a peer's whole MagicDNS name, or, as Tailscale's
-// own dialer takes them, its machine name alone (the name's first label) when only one peer has it (nodes shared from
-// another tailnet can have the same machine name). An address of the network's family is picked, IPv4 first for "tcp".
-func lookUpPeerName(ctx context.Context, t tunnel, network, name string) (ip netip.Addr, found bool, err error) {
-	peers, err := t.peerNames(ctx)
-	if err != nil {
-		return netip.Addr{}, false, err
-	}
-	var short []namedPeer
-	for _, p := range peers {
-		full := strings.ToLower(strings.TrimSuffix(p.name, "."))
-		if full == "" {
-			continue
-		}
-		if full == name {
-			return addrFor(p, network, name)
-		}
-		if machine, _, _ := strings.Cut(full, "."); !strings.Contains(name, ".") && machine == name {
-			short = append(short, p)
-		}
-	}
-	switch len(short) {
-	case 0:
-		return netip.Addr{}, false, nil
-	case 1:
-		return addrFor(short[0], network, name)
-	default:
-		return netip.Addr{}, false, fmt.Errorf("tsnet proxy: %d peers on the tailnet are called %s: use the whole name", len(short), name)
-	}
-}
-
 // addrFor picks the peer's address for the network ("tcp4", "tcp6", or "tcp": IPv4 if it has one).
-func addrFor(p namedPeer, network, name string) (netip.Addr, bool, error) {
+func addrFor(ips []netip.Addr, network, name string) (netip.Addr, error) {
 	var v6 netip.Addr
-	for _, ip := range p.ips {
+	for _, ip := range ips {
 		switch {
 		case ip.Is4() && network != "tcp6":
-			return ip, true, nil
+			return ip, nil
 		case ip.Is6() && network == "tcp6":
-			return ip, true, nil
+			return ip, nil
 		case ip.Is6() && !v6.IsValid() && network == "tcp":
 			v6 = ip
 		}
 	}
 	if v6.IsValid() {
-		return v6, true, nil
+		return v6, nil
 	}
-	return netip.Addr{}, false, fmt.Errorf("tsnet proxy: the peer %s has no address for %s", name, network)
+	return netip.Addr{}, fmt.Errorf("tsnet proxy: the peer %s has no address for %s", name, network)
 }
 
 // proxyListener lets in at most maxProxyConns connections at once, each with handshakeTimeout to finish its SOCKS5

@@ -60,6 +60,9 @@ type Node struct {
 	// Stops watch.
 	stopWatching context.CancelFunc
 
+	// The network map's peers by name, for the proxy; kept by watch.
+	names peerNames
+
 	mu sync.Mutex
 	// The backend's last error since it was last running (a refused auth key, say), for Status.
 	lastError string
@@ -113,14 +116,17 @@ func Start(dir, hostname, authKey, proxyUser, proxyPassword string, listener Lis
 // watch follows the backend's notifications (the IPN bus, as the Tailscale app does) and tells listener of each
 // one that may change Status: its state, its own addresses (SelfChange), its sign-in URL, an error. It also keeps
 // the errors for Status: when the node can't join (the control server refused the auth key), that's said only once,
-// here, and the state just stays NeedsLogin.
+// here, and the state just stays NeedsLogin. And it keeps the proxy's index of peers by name: the first notification
+// has the network map's peers, and later ones each peer added, changed or removed (a new network map is all of them).
+// Patches to a peer (online, endpoints) can't change its name or addresses, so they're asked for only to keep them
+// from coming as whole peers.
 func (n *Node) watch(ctx context.Context, listener Listener) {
 	lc, err := n.srv.LocalClient()
 	if err != nil {
 		log.Printf("tsnet: no local client to watch: %v", err)
 		return
 	}
-	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
+	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches)
 	if err != nil {
 		log.Printf("tsnet: can't watch the node: %v", err)
 		return
@@ -130,6 +136,15 @@ func (n *Node) watch(ctx context.Context, listener Listener) {
 		note, err := watcher.Next()
 		if err != nil {
 			return // closed
+		}
+		if note.InitialStatus != nil {
+			n.names.seed(note.InitialStatus)
+		}
+		if len(note.PeersChanged) > 0 || len(note.PeersRemoved) > 0 {
+			n.names.changed(note.PeersChanged, note.PeersRemoved)
+		}
+		if note.State != nil && *note.State != ipn.Starting && *note.State != ipn.Running {
+			n.names.clear()
 		}
 		n.mu.Lock()
 		if note.ErrMessage != nil {
@@ -177,23 +192,8 @@ func (n *Node) running(ctx context.Context) (bool, error) {
 	return st.BackendState == ipn.Running.String(), nil
 }
 
-// peerNames lists the peers in the node's network map with their MagicDNS names: Tailscale's status, which reads the
-// network map, never DNS.
-func (n *Node) peerNames(ctx context.Context) ([]namedPeer, error) {
-	lc, err := n.srv.LocalClient()
-	if err != nil {
-		return nil, err
-	}
-	st, err := lc.Status(ctx)
-	if err != nil {
-		return nil, err
-	}
-	peers := make([]namedPeer, 0, len(st.Peer))
-	for _, p := range st.Peer {
-		peers = append(peers, namedPeer{name: p.DNSName, ips: p.TailscaleIPs})
-	}
-	return peers, nil
-}
+// peerNamed reads the index watch keeps: a lookup in memory, never a status built from the node.
+func (n *Node) peerNamed(name string) []netip.Addr { return n.names.lookUp(name) }
 
 // ProxyPort is the loopback port of the SOCKS5 proxy into the tailnet (0 for a Node not made by Start).
 func (n *Node) ProxyPort() int {
