@@ -14,13 +14,18 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/socks5"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
 )
 
-// fakeTunnel stands in for the node: peers are the addresses it knows, and it's running once told.
+// fakeTunnel stands in for the node: peers are the addresses it knows, names the network map's names for them, and
+// it's running once told.
 type fakeTunnel struct {
 	mu        sync.Mutex
 	peers     map[netip.Addr]bool
+	names     peerNames
 	isRunning atomic.Bool
 	dialed    atomic.Int32
 	// What a dial connects to (an echo server), standing in for the peer.
@@ -41,19 +46,24 @@ func (f *fakeTunnel) dialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn
 
 func (f *fakeTunnel) running(context.Context) (bool, error) { return f.isRunning.Load(), nil }
 
+func (f *fakeTunnel) peerNamed(name string) ([]netip.Addr, bool) { return f.names.lookUp(name) }
+
 var peer = netip.MustParseAddr("100.101.102.103")
 
 func TestDialsOnlyPeersThroughTheTunnel(t *testing.T) {
 	tun := &fakeTunnel{peers: map[netip.Addr]bool{peer: true}}
 	tun.isRunning.Store(true)
+	tun.names.stateChanged(true, true)
 	for _, c := range []struct {
 		network, address, want string
 	}{
-		{"tcp", "100.64.0.9:80", "not a peer"},            // in Tailscale's range, but no peer: never the device's own network
-		{"tcp", "100.100.100.100:53", "not a peer"},       // Tailscale's service address
-		{"tcp", "192.168.1.1:80", "not on the tailnet"},   // the LAN
-		{"tcp", "example.com:80", "not an IP address"},    // names aren't resolved here
-		{"udp", peer.String() + ":53", "only TCP"},        // no UDP relay
+		{"tcp", "100.64.0.9:80", "not a peer"},              // in Tailscale's range, but no peer: never the device's own network
+		{"tcp", "100.100.100.100:53", "not a peer"},         // Tailscale's service address
+		{"tcp", "192.168.1.1:80", "not on the tailnet"},     // the LAN
+		{"tcp", "example.com:80", "no peer on the tailnet"}, // names only from the network map
+		{"tcp", "exa mple:80", "not an IP address or name"},
+		{"tcp", "100.64.0.9:http", "not an IP address or name"},
+		{"udp", peer.String() + ":53", "only TCP"}, // no UDP relay
 	} {
 		_, err := dialThroughTunnel(context.Background(), tun, c.network, c.address)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -62,6 +72,266 @@ func TestDialsOnlyPeersThroughTheTunnel(t *testing.T) {
 	}
 	if n := tun.dialed.Load(); n != 0 {
 		t.Errorf("dialed %d times, want none", n)
+	}
+}
+
+// A tailnet whose network map names two peers; the dial is recorded as the address it went to.
+var (
+	server     = netip.MustParseAddr("100.101.102.104")
+	server6    = netip.MustParseAddr("fd7a:115c:a1e0::104")
+	laptop     = netip.MustParseAddr("100.101.102.105")
+	tailnetMap = []*tailcfg.Node{
+		mapNode(1, "couchbot.example-tailnet.ts.net.", server, server6),
+		mapNode(2, "laptop.example-tailnet.ts.net.", laptop),
+	}
+)
+
+// mapNode is a peer as the network map has it.
+func mapNode(id tailcfg.NodeID, name string, ips ...netip.Addr) *tailcfg.Node {
+	n := &tailcfg.Node{ID: id, Name: name}
+	for _, ip := range ips {
+		n.Addresses = append(n.Addresses, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+	return n
+}
+
+type recordingTunnel struct {
+	*fakeTunnel
+	dialedTo []netip.AddrPort
+}
+
+func (r *recordingTunnel) dialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	r.mu.Lock()
+	r.dialedTo = append(r.dialedTo, dst)
+	r.mu.Unlock()
+	return r.fakeTunnel.dialPeer(ctx, dst)
+}
+
+func tailnetTunnel(t *testing.T) *recordingTunnel {
+	tun := &recordingTunnel{fakeTunnel: &fakeTunnel{
+		peers:  map[netip.Addr]bool{server: true, server6: true, laptop: true, peer: true},
+		target: echoServer(t),
+	}}
+	tun.names.changed(tailnetMap, nil)
+	tun.names.stateChanged(true, true)
+	tun.isRunning.Store(true)
+	return tun
+}
+
+func TestDialsPeersByTheirTailnetNames(t *testing.T) {
+	for _, c := range []struct {
+		network, address string
+		want             netip.AddrPort
+	}{
+		{"tcp", "couchbot.example-tailnet.ts.net:443", netip.AddrPortFrom(server, 443)},  // IPv4 first
+		{"tcp", "COUCHBOT.Example-Tailnet.TS.net:443", netip.AddrPortFrom(server, 443)},  // DNS names ignore case
+		{"tcp", "couchbot.example-tailnet.ts.net.:443", netip.AddrPortFrom(server, 443)}, // fully qualified
+		{"tcp", "Laptop.Example-Tailnet.ts.net.:22", netip.AddrPortFrom(laptop, 22)},
+		{"tcp6", "couchbot.example-tailnet.ts.net:443", netip.AddrPortFrom(server6, 443)},
+		{"tcp4", "couchbot.example-tailnet.ts.net:443", netip.AddrPortFrom(server, 443)},
+		{"tcp", peer.String() + ":80", netip.AddrPortFrom(peer, 80)}, // addresses as before
+		{"tcp", "[fd7a:115c:a1e0::104]:443", netip.AddrPortFrom(server6, 443)},
+	} {
+		tun := tailnetTunnel(t)
+		conn, err := dialThroughTunnel(context.Background(), tun, c.network, c.address)
+		if err != nil {
+			t.Errorf("%s %s: %v", c.network, c.address, err)
+			continue
+		}
+		conn.Close()
+		if want := []netip.AddrPort{c.want}; !slices.Equal(tun.dialedTo, want) {
+			t.Errorf("%s %s: dialed %v, want %v", c.network, c.address, tun.dialedTo, want)
+		}
+	}
+}
+
+func TestRefusesNamesNoPeerHas(t *testing.T) {
+	for _, c := range []struct {
+		network, address, want string
+	}{
+		{"tcp", "nas.example-tailnet.ts.net:443", "no peer on the tailnet is called nas.example-tailnet.ts.net"}, // the tailnet's, but no such peer
+		{"tcp", "couchbot.other-tailnet.ts.net:443", "no peer on the tailnet"},                                   // another tailnet's
+		{"tcp", "example.com:443", "no peer on the tailnet is called example.com"},                               // the internet's: never looked up
+		{"tcp", "couchbot.example-tailnet.ts.net.evil.com:443", "no peer on the tailnet"},                        // a name only starting like a peer's
+		{"tcp", "example-tailnet.ts.net:443", "no peer on the tailnet"},                                          // the tailnet itself
+		{"tcp", "couchbot.example-tailnet:443", "no peer on the tailnet"},                                        // part of a peer's name
+		{"tcp", "localhost:80", "no peer on the tailnet"},
+		{"tcp", "couchbot:443", "no peer on the tailnet is called couchbot"}, // the machine name alone: never
+		{"tcp4", "laptop.example-tailnet.ts.net:22", ""},                     // (has IPv4: dials)
+		{"tcp6", "laptop.example-tailnet.ts.net:22", "no address for tcp6"},  // only IPv4
+		{"tcp", ".:443", "not an IP address or name"},
+	} {
+		// Side by side: each name the map lacks is looked for for newPeerWait before it's refused.
+		t.Run(c.network+" "+c.address, func(t *testing.T) {
+			t.Parallel()
+			tun := tailnetTunnel(t)
+			conn, err := dialThroughTunnel(context.Background(), tun, c.network, c.address)
+			if c.want == "" {
+				if err != nil {
+					t.Error(err)
+				} else {
+					conn.Close()
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("got %v, want an error saying %q", err, c.want)
+			}
+			if len(tun.dialedTo) != 0 {
+				t.Errorf("dialed %v, want nothing", tun.dialedTo)
+			}
+		})
+	}
+}
+
+func TestNameWaitsForTheNotificationsWhenTheBackendIsAhead(t *testing.T) {
+	// The backend says it's running, but the notification with its network map's peers hasn't been applied yet: the
+	// name isn't refused, it's there a moment later.
+	tun := &recordingTunnel{fakeTunnel: &fakeTunnel{peers: map[netip.Addr]bool{server: true}, target: echoServer(t)}}
+	tun.isRunning.Store(true)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		tun.names.changed(tailnetMap, nil)
+		tun.names.stateChanged(true, true)
+	}()
+	c, err := dialThroughTunnel(context.Background(), tun, "tcp", "couchbot.example-tailnet.ts.net:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if want := []netip.AddrPort{netip.AddrPortFrom(server, 443)}; !slices.Equal(tun.dialedTo, want) {
+		t.Errorf("dialed %v, want %v", tun.dialedTo, want)
+	}
+}
+
+func TestPeerJustSharedInIsWaitedFor(t *testing.T) {
+	// The node is running with its map; a peer joins, and the notification naming it comes a moment after the dial.
+	tun := tailnetTunnel(t)
+	added := netip.MustParseAddr("100.101.102.107")
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		tun.mu.Lock()
+		tun.peers[added] = true
+		tun.mu.Unlock()
+		tun.names.changed([]*tailcfg.Node{mapNode(5, "newest.example-tailnet.ts.net.", added)}, nil)
+	}()
+	c, err := dialThroughTunnel(context.Background(), tun, "tcp", "newest.example-tailnet.ts.net:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
+
+func TestNameNoPeerHasIsRefusedSoon(t *testing.T) {
+	// Not at once (a peer may have just joined), but well before the dial's budget runs out.
+	tun := tailnetTunnel(t)
+	start := time.Now()
+	_, err := dialThroughTunnel(context.Background(), tun, "tcp", "nas.example-tailnet.ts.net:443")
+	if err == nil || !strings.Contains(err.Error(), "no peer on the tailnet") {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(start); took < newPeerWait || took > newPeerWait+time.Second {
+		t.Errorf("refused after %v, want about %v", took, newPeerWait)
+	}
+}
+
+func TestNamesAreRefusedOnlyOnceTheirNotificationsSayRunning(t *testing.T) {
+	// Signed out: the names are forgotten, and none is refused as missing until the node is running again.
+	var names peerNames
+	names.changed(tailnetMap, nil)
+	names.stateChanged(true, true)
+	names.stateChanged(false, false)
+	if ips, running := names.lookUp("couchbot.example-tailnet.ts.net"); ips != nil || running {
+		t.Errorf("signed out: %v, running %v", ips, running)
+	}
+	names.stateChanged(false, true) // starting
+	if _, running := names.lookUp("couchbot.example-tailnet.ts.net"); running {
+		t.Error("starting counts as running")
+	}
+}
+
+func TestMachineNameAloneIsNeverResolved(t *testing.T) {
+	// A node shared in from another tailnet, called couchbot there, while this tailnet's couchbot isn't in the map
+	// (hidden by the ACLs, or renamed): the machine name alone must not lead to it.
+	tun := tailnetTunnel(t)
+	tun.names.seed(nil)
+	tun.names.changed([]*tailcfg.Node{mapNode(3, "couchbot.friends-tailnet.ts.net.", peer)}, nil)
+	for _, address := range []string{"couchbot:443", "couchbot.:443", "couchbot.example-tailnet.ts.net:443"} {
+		if _, err := dialThroughTunnel(context.Background(), tun, "tcp", address); err == nil || !strings.Contains(err.Error(), "no peer on the tailnet") {
+			t.Errorf("%s: got %v, want it refused", address, err)
+		}
+	}
+	if len(tun.dialedTo) != 0 {
+		t.Errorf("dialed %v, want nothing", tun.dialedTo)
+	}
+	// Its own whole name still reaches it.
+	conn, err := dialThroughTunnel(context.Background(), tun, "tcp", "couchbot.friends-tailnet.ts.net:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if want := []netip.AddrPort{netip.AddrPortFrom(peer, 443)}; !slices.Equal(tun.dialedTo, want) {
+		t.Errorf("dialed %v, want %v", tun.dialedTo, want)
+	}
+}
+
+func TestNamesStillOnlyReachPeers(t *testing.T) {
+	// Whatever the map says a name is, the address goes through the same checks as one dialed by number: on the
+	// tailnet, and a peer WireGuard reaches.
+	for _, c := range []struct {
+		ip   netip.Addr
+		want string
+	}{
+		{netip.MustParseAddr("192.168.1.10"), "not on the tailnet"}, // outside 100.64.0.0/10 and fd7a:115c:a1e0::/48
+		{netip.MustParseAddr("100.64.0.9"), "not a peer"},           // the tailnet's range, but no peer
+	} {
+		tun := tailnetTunnel(t)
+		// The index keeps only Tailscale addresses from notifications, so set the entry directly.
+		tun.names.mu.Lock()
+		tun.names.setLocked(9, "odd.example-tailnet.ts.net.", []netip.Addr{c.ip})
+		tun.names.mu.Unlock()
+		_, err := dialThroughTunnel(context.Background(), tun, "tcp", "odd.example-tailnet.ts.net:443")
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: got %v, want an error saying %q", c.ip, err, c.want)
+		}
+		if len(tun.dialedTo) != 0 {
+			t.Errorf("%v: dialed %v, want nothing", c.ip, tun.dialedTo)
+		}
+	}
+}
+
+func TestWaitsForTheNameWhileTheNodeStarts(t *testing.T) {
+	tun := &fakeTunnel{peers: map[netip.Addr]bool{}, target: echoServer(t)}
+	// Until the node has its network map it knows no names: the request waits for it rather than failing or going to
+	// the device's DNS.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		tun.mu.Lock()
+		tun.peers = map[netip.Addr]bool{server: true}
+		tun.mu.Unlock()
+		tun.names.changed(tailnetMap, nil)
+		tun.names.stateChanged(true, true)
+		tun.isRunning.Store(true)
+	}()
+	c, err := dialThroughTunnel(context.Background(), tun, "tcp", "couchbot.example-tailnet.ts.net:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
+
+func TestProxyTakesTailnetNames(t *testing.T) {
+	// Through the SOCKS5 server, as OkHttp sends a name it hasn't resolved (address type 3, a domain name).
+	tun := tailnetTunnel(t)
+	addr := startProxy(t, tun)
+	d, _ := proxy.SOCKS5("tcp", addr, &proxy.Auth{User: "app", Password: "secret"}, proxy.Direct)
+	c, err := d.Dial("tcp", "couchbot.example-tailnet.ts.net:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if _, err := d.Dial("tcp", "example.com:443"); err == nil {
+		t.Error("connected to a name that's no peer's")
 	}
 }
 
@@ -248,8 +518,10 @@ func startProxy(t *testing.T, tun tunnel) string {
 	}
 	t.Cleanup(func() { l.Close() })
 	socks := &socks5.Server{
-		Logf:     t.Logf,
-		Dialer:   func(ctx context.Context, network, addr string) (net.Conn, error) { return dialThroughTunnel(ctx, tun, network, addr) },
+		Logf: t.Logf,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialThroughTunnel(ctx, tun, network, addr)
+		},
 		Username: "app",
 		Password: "secret",
 	}
@@ -275,3 +547,40 @@ func echoServer(t *testing.T) string {
 	}()
 	return l.Addr().String()
 }
+
+func TestNameIndexFollowsTheNetworkMap(t *testing.T) {
+	var names peerNames
+	names.seed(&ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		key.NewNode().Public(): {NodeID: 1, DNSName: "couchbot.example-tailnet.ts.net.", TailscaleIPs: []netip.Addr{server}},
+	}})
+	if got := ipsOf(names.lookUp("couchbot.example-tailnet.ts.net")); !slices.Equal(got, []netip.Addr{server}) {
+		t.Errorf("seeded: %v", got)
+	}
+	// Renamed, and a new peer: the old name goes.
+	names.changed([]*tailcfg.Node{mapNode(1, "couchbot-1.example-tailnet.ts.net.", server), mapNode(2, "laptop.example-tailnet.ts.net.", laptop)}, nil)
+	if got := ipsOf(names.lookUp("couchbot.example-tailnet.ts.net")); got != nil {
+		t.Errorf("old name still resolves to %v", got)
+	}
+	if got := ipsOf(names.lookUp("couchbot-1.example-tailnet.ts.net")); !slices.Equal(got, []netip.Addr{server}) {
+		t.Errorf("renamed: %v", got)
+	}
+	// Removed.
+	names.changed(nil, []tailcfg.NodeID{2})
+	if got := ipsOf(names.lookUp("laptop.example-tailnet.ts.net")); got != nil {
+		t.Errorf("removed peer still resolves to %v", got)
+	}
+	// Only Tailscale addresses are kept from the map (a subnet route isn't the peer's address).
+	n := mapNode(4, "router.example-tailnet.ts.net.", netip.MustParseAddr("100.101.102.106"))
+	n.Addresses = append(n.Addresses, netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("192.168.2.1/32"))
+	names.changed([]*tailcfg.Node{n}, nil)
+	if got := ipsOf(names.lookUp("router.example-tailnet.ts.net")); !slices.Equal(got, []netip.Addr{netip.MustParseAddr("100.101.102.106")}) {
+		t.Errorf("router: %v", got)
+	}
+	// Signed out: nothing.
+	names.clear()
+	if got := ipsOf(names.lookUp("couchbot-1.example-tailnet.ts.net")); got != nil {
+		t.Errorf("after clear: %v", got)
+	}
+}
+
+func ipsOf(ips []netip.Addr, _ bool) []netip.Addr { return ips }
