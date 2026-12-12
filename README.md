@@ -110,8 +110,9 @@ map alone (kept in memory as the node hears of it), never the device's DNS or th
 through the same checks as one given by number, so an HTTPS client can reach a peer by the name on its certificate
 (Tailscale Serve's): send the name through the proxy unresolved (OkHttp does, for a host its `ProxySelector` sends to
 a SOCKS proxy) rather than looking it up on the device. A connection to a peer waits up to 15 s while the node starts
-(it knows no peers until it has its network map), then fails; one to an address or name that isn't a peer of a running
-node fails at once. The proxy holds 512 connections at most, and closes one that hasn't finished its SOCKS handshake
+(it knows no peers until it has its network map), then fails; one to an address that isn't a peer of a running node
+fails at once, and one to a name no peer has after half a second (a peer that has only just joined gets that long to
+appear). The proxy holds 512 connections at most, and closes one that hasn't finished its SOCKS handshake
 within 25 s.
 
 Telling the node about network changes: follow the best network that isn't a VPN (with the Tailscale app's VPN on,
