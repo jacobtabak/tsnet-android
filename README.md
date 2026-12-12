@@ -86,7 +86,7 @@ Sending tailnet addresses through the proxy with OkHttp:
 ```kotlin
 val proxySelector = object : ProxySelector() {
     override fun select(uri: URI): List<Proxy> =
-        if (isTailnetAddress(uri.host)) {   // 100.64.0.0/10, fd7a:115c:a1e0::/48
+        if (isTailnetAddress(uri.host)) {   // 100.64.0.0/10, fd7a:115c:a1e0::/48, or a name ending .<tailnet>.ts.net
             listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), node.proxyPort().toInt())))
         } else {
             listOf(Proxy.NO_PROXY)
@@ -104,9 +104,12 @@ Authenticator.setDefault(object : Authenticator() {
 })
 ```
 
-The proxy takes IP addresses only (the app resolves names; MagicDNS names aren't resolved through it), and TCP only.
-A connection to a peer waits up to 15 s while the node starts (it knows no peers until it has its network map), then
-fails; one to an address that isn't a peer of a running node fails at once. The proxy holds 512 connections at most,
+The proxy takes a peer's address or its MagicDNS name (`machine.tailnet.ts.net`, or the machine name alone when only
+one peer has it), and TCP only. A name is resolved from the node's network map alone, never the device's DNS or the
+internet, so an HTTPS client can reach a peer by the name on its certificate (Tailscale Serve's): send the name
+through the proxy unresolved (OkHttp does, for a host its `ProxySelector` sends to a SOCKS proxy) rather than looking
+it up on the device. A connection to a peer waits up to 15 s while the node starts (it knows no peers until it has its
+network map), then fails; one to an address or name that isn't a peer of a running node fails at once. The proxy holds 512 connections at most,
 and closes one that hasn't finished its SOCKS handshake within 25 s.
 
 Telling the node about network changes: follow the best network that isn't a VPN (with the Tailscale app's VPN on,

@@ -177,6 +177,24 @@ func (n *Node) running(ctx context.Context) (bool, error) {
 	return st.BackendState == ipn.Running.String(), nil
 }
 
+// peerNames lists the peers in the node's network map with their MagicDNS names: Tailscale's status, which reads the
+// network map, never DNS.
+func (n *Node) peerNames(ctx context.Context) ([]namedPeer, error) {
+	lc, err := n.srv.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	peers := make([]namedPeer, 0, len(st.Peer))
+	for _, p := range st.Peer {
+		peers = append(peers, namedPeer{name: p.DNSName, ips: p.TailscaleIPs})
+	}
+	return peers, nil
+}
+
 // ProxyPort is the loopback port of the SOCKS5 proxy into the tailnet (0 for a Node not made by Start).
 func (n *Node) ProxyPort() int {
 	if n.proxy == nil {
