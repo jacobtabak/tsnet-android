@@ -24,6 +24,10 @@ const dialTimeout = 15 * time.Second
 // How often a waiting connection looks again (the node takes about a second to come up).
 const peerPoll = 50 * time.Millisecond
 
+// How long a name a running node's network map lacks is looked for before it's refused: a peer that has just joined
+// is named by a notification that can arrive a moment after its address works.
+const newPeerWait = 500 * time.Millisecond
+
 // How long a connection has to sign in and ask for its address (and wait for it, dialTimeout): one that doesn't is
 // closed, so connections that never finish can't pile up.
 const handshakeTimeout = dialTimeout + 10*time.Second
@@ -34,12 +38,13 @@ const maxProxyConns = 512
 
 // tunnel is what the proxy needs of the node to dial: whether an address is a peer (WireGuard reaches it), dialing a
 // peer through the tunnel, whether the node is running (once it is, an address that's no peer won't become one), and
-// the addresses of the peer its network map gives a MagicDNS name (none until it has a network map).
+// the addresses of the peer its network map gives a MagicDNS name, with whether the names known so far are a running
+// node's (none until it has a network map).
 type tunnel interface {
 	isPeer(ip netip.Addr) bool
 	dialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 	running(ctx context.Context) (bool, error)
-	peerNamed(name string) []netip.Addr
+	peerNamed(name string) (ips []netip.Addr, running bool)
 }
 
 // dialThroughTunnel connects to a peer on the tailnet over TCP, through the tunnel and nowhere else.
@@ -118,22 +123,27 @@ func nameAndPort(address string) (name string, port uint16, ok bool) {
 
 // resolvePeerName finds the peer the network map calls name, waiting (as a dial to a peer's address does) while the
 // node starts and has no network map yet.
+//
+// "Running" here is the names' own, from the notifications that fill them, not the backend's state (tunnel.running):
+// the backend goes running a moment before the notification with its network map's peers has been applied, and a
+// name asked for then would be refused though it's on the map. Even once the names are a running node's, a name they
+// lack is looked for a little longer (newPeerWait), for a peer that has just joined or been shared in: its addresses
+// may already be a peer's while the notification naming it is still on its way.
 func resolvePeerName(ctx context.Context, t tunnel, network, name string) (netip.Addr, error) {
+	var missingSince time.Time
 	for {
-		if ips := t.peerNamed(name); ips != nil {
+		ips, running := t.peerNamed(name)
+		if ips != nil {
 			return addrFor(ips, network, name)
 		}
-		running, err := t.running(ctx)
-		if err != nil {
-			return netip.Addr{}, err
-		}
 		if running {
-			// Looked at again once running: the node may have got its network map, and gone running, since the first
-			// look.
-			if ips := t.peerNamed(name); ips != nil {
-				return addrFor(ips, network, name)
+			if missingSince.IsZero() {
+				missingSince = time.Now()
+			} else if time.Since(missingSince) >= newPeerWait {
+				return netip.Addr{}, fmt.Errorf("tsnet proxy: no peer on the tailnet is called %s", name)
 			}
-			return netip.Addr{}, fmt.Errorf("tsnet proxy: no peer on the tailnet is called %s", name)
+		} else {
+			missingSince = time.Time{}
 		}
 		select {
 		case <-ctx.Done():

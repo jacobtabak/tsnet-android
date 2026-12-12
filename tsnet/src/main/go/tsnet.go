@@ -14,9 +14,9 @@ package tsnet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -143,8 +143,8 @@ func (n *Node) watch(ctx context.Context, listener Listener) {
 		if len(note.PeersChanged) > 0 || len(note.PeersRemoved) > 0 {
 			n.names.changed(note.PeersChanged, note.PeersRemoved)
 		}
-		if note.State != nil && *note.State != ipn.Starting && *note.State != ipn.Running {
-			n.names.clear()
+		if note.State != nil {
+			n.names.stateChanged(*note.State == ipn.Running, *note.State == ipn.Starting || *note.State == ipn.Running)
 		}
 		n.mu.Lock()
 		if note.ErrMessage != nil {
@@ -193,7 +193,7 @@ func (n *Node) running(ctx context.Context) (bool, error) {
 }
 
 // peerNamed reads the index watch keeps: a lookup in memory, never a status built from the node.
-func (n *Node) peerNamed(name string) []netip.Addr { return n.names.lookUp(name) }
+func (n *Node) peerNamed(name string) (ips []netip.Addr, running bool) { return n.names.lookUp(name) }
 
 // ProxyPort is the loopback port of the SOCKS5 proxy into the tailnet (0 for a Node not made by Start).
 func (n *Node) ProxyPort() int {

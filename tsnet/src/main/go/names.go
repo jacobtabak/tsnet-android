@@ -20,6 +20,10 @@ type peerNames struct {
 	mu     sync.Mutex
 	byID   map[tailcfg.NodeID]namedPeer
 	byName map[string]tailcfg.NodeID
+	// Whether the notifications applied so far have said the node is running. The bus sends a network map's peers
+	// before the state that follows it, so once this is set the index has the map: only then may a name it lacks be
+	// refused. The backend's own state (Node.running) can be ahead of the notifications this goroutine has applied.
+	running bool
 }
 
 type namedPeer struct {
@@ -29,15 +33,26 @@ type namedPeer struct {
 
 func canonicalName(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) }
 
-// lookUp gives the addresses of the peer called name (already canonical), nil when none is.
-func (p *peerNames) lookUp(name string) []netip.Addr {
+// lookUp gives the addresses of the peer called name (already canonical), nil when none is, and whether the index has
+// seen the node running (so has its network map).
+func (p *peerNames) lookUp(name string) (ips []netip.Addr, running bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	id, ok := p.byName[name]
-	if !ok {
-		return nil
+	if id, ok := p.byName[name]; ok {
+		ips = p.byID[id].ips
 	}
-	return p.byID[id].ips
+	return ips, p.running
+}
+
+// stateChanged takes in the node's state, after any peers the same notification carried. Leaving the tailnet (signed
+// out, stopped) forgets every peer: a new network map will name them again.
+func (p *peerNames) stateChanged(running, onTailnet bool) {
+	if !onTailnet {
+		p.clear()
+	}
+	p.mu.Lock()
+	p.running = running
+	p.mu.Unlock()
 }
 
 // seed starts over from a status's peers (the bus's first notification, which describes the network map as it is).
@@ -72,8 +87,7 @@ func (p *peerNames) changed(nodes []*tailcfg.Node, removed []tailcfg.NodeID) {
 	}
 }
 
-// clear forgets every peer: the node has left its tailnet (signed out, stopped), and a new network map will name them
-// again.
+// clear forgets every peer.
 func (p *peerNames) clear() { p.seed(nil) }
 
 func (p *peerNames) setLocked(id tailcfg.NodeID, name string, ips []netip.Addr) {
